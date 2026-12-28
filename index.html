@@ -1,4 +1,4 @@
-```html
+
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -949,4 +949,162 @@
             recorder.stop();
           }
 
-          await stopPromi
+          await stopPromise;
+
+          const finalMime = recorder.mimeType || mimeType || 'video/webm';
+          const ext = finalMime.includes('mp4') ? 'mp4' : 'webm';
+          const blob = new Blob(chunks, { type: finalMime });
+
+          if (!blob || blob.size === 0) {
+            showToast('Erro: o vídeo montado veio com 0 bytes.');
+            return;
+          }
+
+          if (lastVideoUrl) URL.revokeObjectURL(lastVideoUrl);
+          lastVideoBlob = blob;
+          lastVideoMime = finalMime;
+          lastVideoUrl = URL.createObjectURL(blob);
+          lastVideoFilename = `mosh-live-${Date.now()}.${ext}`;
+
+          previewVideo.src = lastVideoUrl;
+          videoMetaInfo.textContent = `${ext.toUpperCase()} • ${formatBytes(blob.size)} • ${framesToRender.length} frames`;
+          downloadContainer.classList.remove('hidden');
+          showToast('Vídeo montado sem tempo morto!');
+        } catch (err) {
+          console.error('Erro ao montar vídeo:', err);
+          showToast('Erro ao montar o vídeo. Tente gravar novamente.');
+        } finally {
+          renderProgressContainer.classList.add('hidden');
+          setControlsDisabled(false);
+          isStitching = false;
+        }
+      }
+
+      function stopRecording() {
+        if (!isRecording) return;
+        isRecording = false;
+        clearInterval(recTimerInterval);
+        recBadge.classList.add('hidden');
+        pausedBadge.classList.add('hidden');
+
+        recordBtn.className = 'py-3 px-3 rounded-2xl font-mono font-bold text-xs bg-zinc-900 hover:bg-zinc-800 text-neon-pink border border-neon-pink/50 flex items-center justify-center gap-2 active:scale-95 transition';
+        recordBtnDot.className = 'w-2.5 h-2.5 rounded-full bg-neon-pink shrink-0';
+        recordBtnText.textContent = 'Gravar';
+
+        if (capturedFrames.length === 0) {
+          showToast('Nenhum frame capturado. Destrave a câmera enquanto grava.');
+          return;
+        }
+
+        const framesCopy = capturedFrames.slice();
+        capturedFrames = [];
+        stitchFramesToVideo(framesCopy);
+      }
+
+      // --- Eventos ---
+      moshActionBtn.addEventListener('click', () => {
+        if (!isCameraReady || isStitching) return;
+        if (moshMode === 'normal' || moshMode === 'moshing') {
+          setMode('frozen');
+        } else {
+          setMode('moshing');
+        }
+      });
+
+      resetBtn.addEventListener('click', () => {
+        if (!isCameraReady || isStitching) return;
+        setMode('normal');
+        showToast('I-Frame enviado!');
+      });
+
+      switchCamBtn.addEventListener('click', () => {
+        if (isStitching) return;
+        facingMode = facingMode === 'environment' ? 'user' : 'environment';
+        startCamera();
+      });
+
+      recordBtn.addEventListener('click', () => {
+        if (isStitching) return;
+        if (isRecording) stopRecording();
+        else startRecording();
+      });
+
+      closePreviewBtn.addEventListener('click', () => {
+        downloadContainer.classList.add('hidden');
+      });
+
+      shareBtn.addEventListener('click', async () => {
+        if (!lastVideoBlob) {
+          showToast('Nenhum vídeo gravado ainda.');
+          return;
+        }
+        try {
+          const file = new File([lastVideoBlob], lastVideoFilename, { type: lastVideoMime });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              files: [file],
+              title: 'MOSH.LIVE',
+              text: 'Vídeo gravado no MOSH.LIVE'
+            });
+            showToast('Compartilhado / salvo!');
+          } else {
+            showToast('Compartilhamento nativo não suportado. Use Baixar Vídeo.');
+          }
+        } catch (err) {
+          if (err && err.name !== 'AbortError') {
+            console.warn('Erro ao compartilhar:', err);
+            showToast('Não foi possível compartilhar. Tente Baixar Vídeo.');
+          }
+        }
+      });
+
+      downloadBtn.addEventListener('click', () => {
+        if (!lastVideoUrl) {
+          showToast('Nenhum vídeo gravado ainda.');
+          return;
+        }
+        try {
+          const tempLink = document.createElement('a');
+          tempLink.style.display = 'none';
+          tempLink.href = lastVideoUrl;
+          tempLink.download = lastVideoFilename;
+          document.body.appendChild(tempLink);
+          tempLink.click();
+          setTimeout(() => {
+            if (tempLink.parentNode) tempLink.parentNode.removeChild(tempLink);
+          }, 250);
+          showToast('Download iniciado!');
+        } catch (err) {
+          console.error('Erro ao baixar vídeo:', err);
+          showToast('Falha no download direto. Use Salvar / Compartilhar.');
+        }
+      });
+
+      retryCamBtn.addEventListener('click', () => startCamera());
+
+      bitrateSlider.addEventListener('input', (e) => {
+        const kbps = parseInt(e.target.value, 10);
+        currentBitrate = kbps * 1000;
+        bitrateVal.textContent = `${kbps} kbps`;
+        configureEncoder();
+      });
+
+      repeatSlider.addEventListener('input', (e) => {
+        repeatPFrames = parseInt(e.target.value, 10);
+        repeatVal.textContent = `${repeatPFrames}x`;
+      });
+
+      ghostSlider.addEventListener('input', (e) => {
+        const pct = parseInt(e.target.value, 10);
+        ghostOpacity = pct / 100;
+        ghostVal.textContent = `${pct}%`;
+        ghostCanvas.style.opacity = String(ghostOpacity);
+      });
+
+      window.addEventListener('load', () => {
+        startCamera();
+      });
+    })();
+  </script>
+</body>
+</html>
