@@ -398,4 +398,555 @@
       let isStitching = false;
 
       let recElapsedMs = 0;
- 
+      let recLastTick = 0;
+      let recTimerInterval = null;
+
+      let lastVideoUrl = null;
+      let lastVideoBlob = null;
+      let lastVideoFilename = 'mosh-live.webm';
+      let lastVideoMime = 'video/webm';
+
+      let toastTimeout = null;
+
+      // --- Utilitários de UI ---
+      function showToast(msg) {
+        toastBox.textContent = msg;
+        toastBox.classList.remove('hidden');
+        clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(() => toastBox.classList.add('hidden'), 2600);
+      }
+
+      function showError(title, msg) {
+        errorTitle.textContent = title;
+        errorMessage.textContent = msg;
+        errorOverlay.classList.remove('hidden');
+      }
+
+      function formatBytes(bytes) {
+        if (bytes < 1024 * 1024) {
+          return `${(bytes / 1024).toFixed(1)} KB`;
+        }
+        return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      function formatTime(ms) {
+        const secs = Math.floor(ms / 1000);
+        const m = String(Math.floor(secs / 60)).padStart(2, '0');
+        const s = String(secs % 60).padStart(2, '0');
+        return `${m}:${s}`;
+      }
+
+      function setControlsDisabled(disabled) {
+        moshActionBtn.disabled = disabled;
+        resetBtn.disabled = disabled;
+        recordBtn.disabled = disabled;
+        switchCamBtn.disabled = disabled;
+        const opacityClass = disabled ? 'opacity-50' : 'opacity-100';
+        moshActionBtn.classList.toggle('opacity-50', disabled);
+        resetBtn.classList.toggle('opacity-50', disabled);
+        recordBtn.classList.toggle('opacity-50', disabled);
+        switchCamBtn.classList.toggle('opacity-50', disabled);
+        void opacityClass;
+      }
+
+      // --- WebCodecs ---
+      function checkWebCodecsSupport() {
+        return (
+          typeof VideoEncoder !== 'undefined' &&
+          typeof VideoDecoder !== 'undefined' &&
+          typeof VideoFrame !== 'undefined' &&
+          typeof EncodedVideoChunk !== 'undefined'
+        );
+      }
+
+      async function selectBestCodec(width, height) {
+        try {
+          const h264Config = {
+            codec: 'avc1.42001f',
+            width,
+            height,
+            bitrate: currentBitrate,
+            framerate: 30,
+            latencyMode: 'realtime'
+          };
+          const support = await VideoEncoder.isConfigSupported(h264Config);
+          if (support && support.supported) {
+            return 'avc1.42001f';
+          }
+        } catch (err) {
+          console.warn('H.264 não suportado, usando VP8:', err);
+        }
+        return 'vp8';
+      }
+
+      function destroyCodecs() {
+        try {
+          if (encoder && encoder.state !== 'closed') encoder.close();
+        } catch (_) {}
+        try {
+          if (decoder && decoder.state !== 'closed') decoder.close();
+        } catch (_) {}
+        encoder = null;
+        decoder = null;
+        decoderDescription = undefined;
+        hasDecodedKeyFrame = false;
+      }
+
+      function configureEncoder() {
+        if (!encoder || encoder.state === 'closed') return;
+        try {
+          const config = {
+            codec: activeCodec,
+            width: encWidth,
+            height: encHeight,
+            bitrate: currentBitrate,
+            framerate: 30,
+            latencyMode: 'realtime'
+          };
+          if (activeCodec.startsWith('avc1')) {
+            config.avc = { format: 'avc' };
+          }
+          encoder.configure(config);
+        } catch (err) {
+          console.error('Erro ao configurar VideoEncoder:', err);
+        }
+      }
+
+      function configureDecoder(description) {
+        if (!decoder || decoder.state === 'closed') return;
+        try {
+          const decConfig = { codec: activeCodec };
+          if (description) {
+            decConfig.description = description;
+          }
+          decoder.configure(decConfig);
+        } catch (err) {
+          console.error('Erro ao configurar VideoDecoder:', err);
+        }
+      }
+
+      async function initCodecs(width, height) {
+        destroyCodecs();
+        encWidth = width;
+        encHeight = height;
+        canvas.width = width;
+        canvas.height = height;
+        ghostCanvas.width = width;
+        ghostCanvas.height = height;
+        frameIndex = 0;
+        forceNextKeyFrame = true;
+        hasDecodedKeyFrame = false;
+
+        activeCodec = await selectBestCodec(width, height);
+        codecBadge.textContent = activeCodec.startsWith('avc1') ? 'H.264' : 'VP8';
+
+        decoder = new VideoDecoder({
+          output: (decodedFrame) => {
+            try {
+              if (moshMode !== 'frozen') {
+                ctx.drawImage(decodedFrame, 0, 0, canvas.width, canvas.height);
+
+                // Captura frame apenas enquanto grava e NÃO está travado
+                if (isRecording && !isStitching) {
+                  const now = performance.now();
+                  if (now - lastCaptureTime >= FRAME_INTERVAL_MS) {
+                    if (capturedFrames.length < MAX_CAPTURED_FRAMES) {
+                      try {
+                        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+                        capturedFrames.push(dataUrl);
+                        lastCaptureTime = now;
+                      } catch (capErr) {
+                        console.warn('Falha ao capturar frame:', capErr);
+                      }
+                    } else {
+                      showToast('Limite de 900 frames atingido. Finalizando vídeo...');
+                      stopRecording();
+                    }
+                  }
+                }
+              }
+            } catch (err) {
+              console.warn('Erro ao desenhar VideoFrame:', err);
+            } finally {
+              decodedFrame.close();
+            }
+          },
+          error: (err) => {
+            console.warn('Erro no VideoDecoder:', err);
+          }
+        });
+
+        configureDecoder();
+
+        encoder = new VideoEncoder({
+          output: (chunk, metadata) => {
+            if (!decoder || decoder.state !== 'configured') return;
+
+            if (metadata && metadata.decoderConfig && metadata.decoderConfig.description && !decoderDescription) {
+              decoderDescription = metadata.decoderConfig.description;
+              configureDecoder(decoderDescription);
+            }
+
+            if (moshMode === 'normal') {
+              if (chunk.type === 'key') hasDecodedKeyFrame = true;
+              if (!hasDecodedKeyFrame && chunk.type !== 'key') return;
+              try {
+                decoder.decode(chunk);
+              } catch (err) {
+                console.warn('Erro decode (normal):', err);
+              }
+            } else if (moshMode === 'frozen') {
+              return;
+            } else if (moshMode === 'moshing') {
+              if (chunk.type === 'key') return;
+              if (!hasDecodedKeyFrame) return;
+
+              try {
+                if (repeatPFrames > 1) {
+                  const data = new Uint8Array(chunk.byteLength);
+                  chunk.copyTo(data);
+                  for (let i = 0; i < repeatPFrames; i++) {
+                    const cloned = new EncodedVideoChunk({
+                      type: 'delta',
+                      timestamp: chunk.timestamp + i,
+                      duration: chunk.duration,
+                      data
+                    });
+                    decoder.decode(cloned);
+                  }
+                } else {
+                  decoder.decode(chunk);
+                }
+              } catch (err) {
+                console.warn('Erro decode (mosh):', err);
+              }
+            }
+          },
+          error: (err) => {
+            console.error('Erro no VideoEncoder:', err);
+          }
+        });
+
+        configureEncoder();
+      }
+
+      // --- Câmera (getUserMedia) ---
+      function stopCamera() {
+        isCameraReady = false;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        destroyCodecs();
+        if (stream) {
+          stream.getTracks().forEach((track) => track.stop());
+          stream = null;
+        }
+      }
+
+      async function startCamera() {
+        stopCamera();
+        errorOverlay.classList.add('hidden');
+
+        if (!checkWebCodecsSupport()) {
+          showError(
+            'WebCodecs não suportado',
+            'Seu navegador não suporta a API WebCodecs. Abra este arquivo no Google Chrome atualizado via HTTPS.'
+          );
+          return;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showError(
+            'Navegador não suportado',
+            'Não foi possível acessar a câmera (getUserMedia indisponível).'
+          );
+          return;
+        }
+
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              facingMode: { ideal: facingMode },
+              width: { ideal: 640 },
+              height: { ideal: 480 }
+            }
+          });
+
+          video.srcObject = stream;
+          await new Promise((resolve) => {
+            video.onloadedmetadata = () => {
+              video.play().then(resolve).catch(resolve);
+            };
+          });
+
+          const vw = video.videoWidth || 360;
+          const vh = video.videoHeight || 480;
+          const aspect = vw / vh;
+          let targetW = vw >= vh ? 480 : 360;
+          let targetH = Math.round(targetW / aspect);
+          targetW = Math.floor(targetW / 2) * 2;
+          targetH = Math.floor(targetH / 2) * 2;
+
+          await initCodecs(targetW, targetH);
+          isCameraReady = true;
+          setMode('normal');
+
+          if (!rafId) {
+            rafId = requestAnimationFrame(renderLoop);
+          }
+        } catch (err) {
+          console.error('Erro de câmera:', err);
+          let title = 'Permissão de câmera negada';
+          let msg = 'Autorize o acesso à câmera para usar o Live Datamosh.';
+          if (err && err.name === 'NotFoundError') {
+            title = 'Nenhuma câmera encontrada';
+            msg = 'Não detectamos nenhuma câmera disponível neste dispositivo.';
+          } else if (err && err.name === 'NotReadableError') {
+            title = 'Câmera em uso';
+            msg = 'Feche outros aplicativos que estejam usando a câmera e tente novamente.';
+          }
+          showError(title, msg);
+        }
+      }
+
+      // --- Loop contínuo de frames ---
+      function renderLoop() {
+        rafId = requestAnimationFrame(renderLoop);
+        if (!isCameraReady || !encoder || encoder.state !== 'configured') return;
+        if (video.readyState < 2) return;
+        if (encoder.encodeQueueSize > 3) return;
+
+        let frame = null;
+        try {
+          frame = new VideoFrame(video, {
+            timestamp: Math.round(performance.now() * 1000)
+          });
+
+          let keyFrame = false;
+          if (forceNextKeyFrame) {
+            keyFrame = true;
+            forceNextKeyFrame = false;
+          } else if (moshMode === 'normal' && frameIndex % 60 === 0) {
+            keyFrame = true;
+          } else if (moshMode === 'moshing') {
+            keyFrame = false;
+          }
+
+          encoder.encode(frame, { keyFrame });
+          frameIndex++;
+        } catch (err) {
+          console.warn('Erro ao codificar frame:', err);
+        } finally {
+          if (frame) frame.close();
+        }
+      }
+
+      // --- Sincronização do Cronômetro / Badge de Pausa ---
+      function syncRecPauseUI() {
+        if (!isRecording) return;
+        if (moshMode === 'frozen') {
+          pausedBadge.classList.remove('hidden');
+          recDot.classList.remove('bg-neon-pink', 'animate-pulse');
+          recDot.classList.add('bg-neon-amber');
+        } else {
+          pausedBadge.classList.add('hidden');
+          recDot.classList.remove('bg-neon-amber');
+          recDot.classList.add('bg-neon-pink', 'animate-pulse');
+        }
+      }
+
+      function updateRecTimerUI() {
+        if (!isRecording) return;
+        const now = Date.now();
+        if (moshMode !== 'frozen') {
+          recElapsedMs += now - recLastTick;
+        }
+        recLastTick = now;
+        recTimer.textContent = formatTime(recElapsedMs);
+      }
+
+      // --- Controle de Modos (NORMAL / TRAVADO / MOSHANDO) ---
+      function setMode(newMode) {
+        moshMode = newMode;
+
+        viewportContainer.classList.remove('pulse-amber', 'pulse-pink');
+        stateBanner.className = 'hidden absolute top-3 left-3 right-3 px-3.5 py-2 rounded-xl text-center font-mono text-xs font-bold tracking-wide backdrop-blur-md border shadow-lg z-30';
+
+        if (newMode === 'normal') {
+          forceNextKeyFrame = true;
+          canvas.classList.remove('invisible');
+          ghostCanvas.classList.add('hidden');
+
+          statusDot.className = 'w-3 h-3 rounded-full bg-neon-emerald shadow-[0_0_8px_#00f59b] shrink-0';
+          statusLabel.textContent = 'NORMAL • I-FRAME';
+
+          moshActionBtn.className = 'w-full py-3.5 px-4 rounded-2xl font-mono font-bold text-sm tracking-wide flex items-center justify-center gap-2 transition active:scale-[0.98] bg-neon-emerald text-black shadow-[0_0_20px_rgba(0,245,155,0.25)]';
+          moshBtnText.textContent = 'TRAVAR (Referência)';
+          moshBtnIcon.innerHTML = '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
+        } else if (newMode === 'frozen') {
+          ghostCtx.clearRect(0, 0, ghostCanvas.width, ghostCanvas.height);
+          ghostCtx.drawImage(canvas, 0, 0, ghostCanvas.width, ghostCanvas.height);
+          ghostCanvas.style.opacity = String(ghostOpacity);
+          ghostCanvas.classList.remove('hidden');
+
+          // Exibe a câmera ao vivo por baixo do fantasma
+          canvas.classList.add('invisible');
+
+          statusDot.className = 'w-3 h-3 rounded-full bg-neon-amber shadow-[0_0_8px_#ffb703] shrink-0';
+          statusLabel.textContent = 'TRAVADO • FANTASMA';
+
+          viewportContainer.classList.add('pulse-amber');
+          stateBanner.textContent = 'TRAVADO — Alinhe com o fantasma e destrave!';
+          stateBanner.classList.remove('hidden');
+          stateBanner.classList.add('bg-neon-amber/20', 'border-neon-amber/70', 'text-amber-100');
+
+          moshActionBtn.className = 'w-full py-3.5 px-4 rounded-2xl font-mono font-bold text-sm tracking-wide flex items-center justify-center gap-2 transition active:scale-[0.98] bg-neon-amber text-black shadow-[0_0_20px_rgba(255,183,3,0.35)]';
+          moshBtnText.textContent = 'DESTRAVAR (Mosh!)';
+          moshBtnIcon.innerHTML = '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>';
+        } else if (newMode === 'moshing') {
+          ghostCanvas.classList.add('hidden');
+          canvas.classList.remove('invisible');
+
+          statusDot.className = 'w-3 h-3 rounded-full bg-neon-pink shadow-[0_0_8px_#ff2a6d] animate-pulse shrink-0';
+          statusLabel.textContent = 'MOSHANDO • P-FRAME';
+
+          viewportContainer.classList.add('pulse-pink');
+          stateBanner.textContent = 'MOSHANDO — Apenas P-Frames ativos!';
+          stateBanner.classList.remove('hidden');
+          stateBanner.classList.add('bg-neon-pink/20', 'border-neon-pink/70', 'text-white');
+
+          moshActionBtn.className = 'w-full py-3.5 px-4 rounded-2xl font-mono font-bold text-sm tracking-wide flex items-center justify-center gap-2 transition active:scale-[0.98] bg-neon-pink text-white shadow-[0_0_20px_rgba(255,42,109,0.35)]';
+          moshBtnText.textContent = 'TRAVAR (Referência)';
+          moshBtnIcon.innerHTML = '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>';
+        }
+
+        recLastTick = Date.now();
+        if (newMode !== 'frozen') {
+          lastCaptureTime = performance.now();
+        }
+        syncRecPauseUI();
+      }
+
+      // --- Gravação Frame-a-Frame (Sem pause/resume do MediaRecorder) ---
+      function getSupportedMimeType() {
+        const types = [
+          'video/mp4',
+          'video/webm;codecs=vp8',
+          'video/webm'
+        ];
+        for (const t of types) {
+          try {
+            if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)) {
+              return t;
+            }
+          } catch (_) {}
+        }
+        return '';
+      }
+
+      function loadImage(src) {
+        return new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = reject;
+          img.src = src;
+        });
+      }
+
+      function startRecording() {
+        if (!isCameraReady) {
+          showToast('Aguarde a câmera iniciar para gravar.');
+          return;
+        }
+        if (isStitching) {
+          showToast('Aguarde a montagem do vídeo anterior.');
+          return;
+        }
+        if (typeof MediaRecorder === 'undefined') {
+          showToast('Seu navegador não suporta gravação de vídeo.');
+          return;
+        }
+
+        capturedFrames = [];
+        lastCaptureTime = 0;
+        downloadContainer.classList.add('hidden');
+        renderProgressContainer.classList.add('hidden');
+        previewVideo.removeAttribute('src');
+        if (lastVideoUrl) {
+          URL.revokeObjectURL(lastVideoUrl);
+          lastVideoUrl = null;
+        }
+        lastVideoBlob = null;
+
+        isRecording = true;
+        recElapsedMs = 0;
+        recLastTick = Date.now();
+        recTimer.textContent = '00:00';
+        recBadge.classList.remove('hidden');
+        syncRecPauseUI();
+
+        clearInterval(recTimerInterval);
+        recTimerInterval = setInterval(updateRecTimerUI, 200);
+
+        recordBtn.className = 'py-3 px-3 rounded-2xl font-mono font-bold text-xs bg-neon-pink text-white border border-neon-pink flex items-center justify-center gap-2 active:scale-95 transition';
+        recordBtnDot.className = 'w-2.5 h-2.5 rounded-sm bg-white animate-pulse shrink-0';
+        recordBtnText.textContent = 'Parar';
+      }
+
+      async function stitchFramesToVideo(framesToRender) {
+        isStitching = true;
+        setControlsDisabled(true);
+        renderProgressContainer.classList.remove('hidden');
+        renderProgressBar.style.width = '0%';
+        renderProgressPct.textContent = '0%';
+        renderProgressInfo.textContent = `0 / ${framesToRender.length} frames`;
+
+        try {
+          const offscreen = document.createElement('canvas');
+          offscreen.width = canvas.width;
+          offscreen.height = canvas.height;
+          const offCtx = offscreen.getContext('2d');
+
+          const mimeType = getSupportedMimeType();
+          const streamOut = offscreen.captureStream(TARGET_FPS);
+          const chunks = [];
+
+          let recorder;
+          try {
+            recorder = new MediaRecorder(streamOut, mimeType ? { mimeType } : undefined);
+          } catch (_) {
+            recorder = new MediaRecorder(streamOut);
+          }
+
+          const stopPromise = new Promise((resolve) => {
+            recorder.ondataavailable = (e) => {
+              if (e.data && e.data.size > 0) chunks.push(e.data);
+            };
+            recorder.onstop = () => resolve();
+          });
+
+          recorder.start(100);
+
+          for (let i = 0; i < framesToRender.length; i++) {
+            try {
+              const img = await loadImage(framesToRender[i]);
+              offCtx.drawImage(img, 0, 0, offscreen.width, offscreen.height);
+            } catch (imgErr) {
+              console.warn('Frame ignorado:', imgErr);
+            }
+
+            const pct = Math.round(((i + 1) / framesToRender.length) * 100);
+            renderProgressBar.style.width = `${pct}%`;
+            renderProgressPct.textContent = `${pct}%`;
+            renderProgressInfo.textContent = `${i + 1} / ${framesToRender.length} frames`;
+
+            await new Promise((r) => setTimeout(r, FRAME_INTERVAL_MS));
+          }
+
+          if (recorder.state !== 'inactive') {
+            recorder.stop();
+          }
+
+          await stopPromi
